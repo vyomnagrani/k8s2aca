@@ -1,0 +1,7 @@
+replicaCount: 1
+frontend:
+  image: mcr.microsoft.com/azuredocs/containerapps-helloworld:latest
+worker:
+  image: busybox:1.37.0
+configuration:
+  greeting: Hello from Helm

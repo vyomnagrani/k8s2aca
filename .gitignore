@@ -1,1 +1,14 @@
 .vs/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+build/
+dist/
+out/
+.coverage
+*.bicep.json
+.k8s2aca-*/
+.env
+.env.*
+*.parameters.local.json

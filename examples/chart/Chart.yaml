@@ -1,0 +1,6 @@
+apiVersion: v2
+name: storefront
+description: Small multi-service Helm migration example (no cluster required)
+type: application
+version: 0.1.0
+appVersion: "1.0"
