@@ -1,119 +1,93 @@
-# k8s2aca Azure Container Apps Deployment Guide
+# Review, validation and cutover
 
-## Prerequisites
+Conversion makes no Azure changes. Never deploy a `draft/` bundle as if it were an equivalent migration.
+This checklist is for a bundle with no static blockers, after reviewing every warning.
 
-✅ **Azure CLI** - Installed (version check needed)  
-✅ **Azure Developer CLI (azd)** - Installed (v1.17.2, can be updated)  
-⚠️ **Docker** - Installed but not running  
+## 1. Capture the source contract
 
-## Quick Start
+Record the chart version/digest, values, namespace, Kubernetes version and rendered resources in a private location.
+Pin images by digest and confirm Linux/amd64 support. Include dependent resources and operator ownership information.
+`helm template` is offline rendering, not discovery: `lookup`, runtime-injected sidecars, admission policies,
+external secrets and cluster defaults may not appear in chart output. Include relevant live resources deliberately.
 
-1. **Make sure you're logged into Azure:**
-   ```powershell
-   az login
-   ```
-
-2. **Deploy immediately** (creates all infrastructure automatically):
-   ```powershell
-   az containerapp up --name k8s2aca-app --resource-group k8s2aca-rg --location eastus --source . --target-port 5000 --ingress external --env-vars FLASK_ENV=production
-   ```
-
-3. **Access your application:**
-   - Your app will be deployed and accessible via HTTPS
-   - The deployment command will show your app URL
-   - Example: `https://k8s2aca-app.calmsand-4cb90aab.eastus.azurecontainerapps.io/`
-
-## Detailed Deployment Steps
-
-### 1. Start Docker
-- Start Docker Desktop application
-- Wait for it to be fully running
-
-### 2. Deploy with AZD (No Setup Required!)
-```powershell
-# Deploy infrastructure and application
-azd up
-```
-
-**That's it!** The app will automatically:
-- ✅ Generate secure session keys
-- ✅ Run in production mode by default
-- ✅ Configure all Azure resources
-- ✅ Set up monitoring and logging
-
-## Architecture Overview
-
-The deployment creates:
-
-- **Resource Group**: Contains all resources
-- **Container Registry**: Stores your application container images
-- **Container Apps Environment**: Managed environment for running containers
-- **Container App**: Your Flask web application
-- **Log Analytics Workspace**: Centralized logging
-- **Application Insights**: Application monitoring and telemetry
-- **Managed Identity**: Secure access to Azure Container Registry
-
-## Application Features
-
-- 🎨 **Azure-branded UI** with official Container Apps logo
-- 📁 **Drag-and-drop file upload** for Kubernetes YAML files
-- 🔄 **Real-time conversion** from K8s to Azure Container Apps
-- 📋 **Copy-to-clipboard** functionality
-- 📥 **Download options** for templates and reports
-- 🛡️ **Security validation** and file type checking
-- 📱 **Responsive design**
-
-## Security Features
-
-- ✅ **Managed Identity** for secure registry access
-- ✅ **No hardcoded credentials**
-- ✅ **HTTPS-only** communication
-- ✅ **CORS policy** configured
-- ✅ **File upload validation**
-- ✅ **Secure secret management**
-
-## Monitoring
-
-- **Application Insights**: Real-time performance monitoring
-- **Log Analytics**: Centralized log aggregation
-- **Health checks**: Built-in container health monitoring
-
-## Scaling
-
-- **Automatic scaling**: 1-10 replicas based on HTTP requests
-- **Resource limits**: 0.5 CPU, 1GB memory per container
-- **Load balancing**: Automatic across replicas
-
-## Troubleshooting
-
-1. **Container Registry SKU issues**: Use `az containerapp up` instead of Bicep files - it automatically selects compatible registry settings
-2. **Permission issues**: Ensure you're logged into Azure CLI with `az login`
-3. **Region limitations**: Try different Azure regions like `eastus`, `westus2`, or `canadacentral`
-4. **Build failures**: Check Dockerfile and requirements.txt
-
-## Useful Commands
+For a chosen application namespace, an optional export using your existing read-only kubectl context is:
 
 ```powershell
-# Check deployment status
-azd show
-
-# View application logs
-azd logs
-
-# Open application in browser
-azd show --output json | ConvertFrom-Json | Select-Object -ExpandProperty services | Select-Object -ExpandProperty k8s2aca-web | Select-Object -ExpandProperty uri
-
-# Update application
-azd deploy
-
-# Clean up resources
-azd down
+kubectl get deployments,replicasets,pods,services,configmaps,secrets,ingresses,networkpolicies,hpa,statefulsets,daemonsets,jobs,cronjobs,pvc,serviceaccounts,roles,rolebindings,poddisruptionbudgets -n my-namespace -o yaml > application-export.yaml
 ```
 
-## Production Considerations
+Before conversion, select the desired workload controllers: a live Deployment export can also include its
+owned ReplicaSets and Pods. Do not convert all three into duplicate apps. Remove completed historical Jobs
+and stale revisions from a migration copy. This command does not export cluster-scoped CRDs, custom resources,
+mutating webhooks, cluster RBAC, PVs or external dependencies: inventory those separately.
+Never commit the export; it contains Secret values. Conversion intentionally does not copy Secret payloads.
 
-- Update the secret key to a strong, random value
-- Configure custom domain if needed
-- Set up monitoring alerts
-- Implement backup strategies
-- Review security settings
+For every endpoint document DNS, port, TLS, paths, authentication, retries and caller dependencies. Capture success,
+failure, background-processing and scheduled-job behavior before changing infrastructure.
+
+## 2. Review the generated assessment
+
+- Resolve all blockers in a migration copy of the input; rerun into a new directory.
+- Treat namespaces as naming only, not isolation. Use separate environments where required.
+- Verify public ingress is intentional. Internal app ingress does not implement NetworkPolicy.
+- Review resource rounding, cost, HPA utilization, minimum replicas and CPU/memory totals.
+- Preserve pod sidecars together; verify init-container startup ordering and shared files.
+- Assign managed identity roles and private registry access explicitly. Verify each image can be pulled.
+- Update Service DNS/ports and environment references; Kubernetes DNS is not available in ACA.
+- Design certificates, DNS, edge/API routing, private networking, data migration and recovery as necessary.
+
+Do not remove source controls just to make the assessment pass. Record why a behavior is obsolete or how its
+equivalent is implemented, reviewed and tested. If an operator or cluster-level requirement cannot be replaced,
+keep that component on AKS and migrate only an independently runnable boundary.
+
+## 3. Validate infrastructure
+
+Use your explicitly selected subscription and region; the tool never chooses an Azure subscription.
+Install Azure CLI and Bicep, authenticate, then select the intended subscription:
+
+```powershell
+az login
+az account set --subscription "<subscription-id>"
+az bicep build --file out\shop\infra\main.bicep
+az group create --name "<resource-group>" --location "<region>"
+az deployment group validate --resource-group "<resource-group>" --template-file out\shop\infra\main.bicep --parameters migrationReviewed=true
+az deployment group what-if --resource-group "<resource-group>" --template-file out\shop\infra\main.bicep --parameters migrationReviewed=true
+```
+
+For workloads with secrets, the secure `secretValues` object must contain **all** tokens listed in
+`assessment.json.requiredSecrets`. Supply it through a protected deployment pipeline or an access-restricted,
+git-ignored ARM parameter file (`--parameters @<private-parameters-file>`). Do not use real secret values on a
+command line. No fake secret defaults are generated; missing keys fail validation/deployment.
+
+For production, prefer Key Vault references with managed identity and least-privilege secret access. Change
+the workload secret bindings to `keyVaultUrl` + `identity`, provision/reuse the vault, and assign access before
+deployment. The converter does not claim that assigning an identity automatically grants permissions.
+
+The Bicep creates an external-capable Consumption-profile environment with default networking and a Log Analytics
+workspace (30-day retention, 1 GiB daily cap). Review log cost and cap-related observability gaps. It is not a
+private enterprise landing zone: extend networking/policies before deployment where required. `what-if` is not
+a quota, region availability, image compatibility or runtime acceptance check.
+
+## 4. Deploy only after approval
+
+The following command creates billable Azure resources. Run only after approving the assessment, cost,
+security and what-if results:
+
+```powershell
+az deployment group create --resource-group "<resource-group>" --template-file out\shop\infra\main.bicep --parameters migrationReviewed=true
+```
+
+Include protected secret parameters if required. Jobs are not started by creating a Manual Job definition.
+ACA Schedule Jobs can begin executing once provisioned: review schedule, idempotency, retries and duplicate
+execution risks before deploying. Avoid simultaneously active source/target schedulers during cutover.
+
+## 5. Verify behavior and cut over
+
+Run workload-specific acceptance tests in a nonproduction environment. Check internal and external reachability,
+authentication/authorization, health probes, cold starts, scale-out/in, sidecars, file mounts, secret rotation,
+job outcomes, retries, observability and failure recovery. Load-test and compare behavior to the source baseline.
+
+Migrate persistent data with the selected service's supported tooling and an explicit consistency/downtime plan;
+this tool never copies volumes or databases. Keep the Kubernetes deployment and data recovery path available.
+Shift DNS/traffic gradually only after acceptance. Define rollback signals and test rollback before deleting
+source resources. Cleanup is a separate, explicitly approved operation.
