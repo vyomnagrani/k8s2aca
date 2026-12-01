@@ -25,6 +25,69 @@ def service(name="web", namespace="default"):
 
 
 class ConversionTests(unittest.TestCase):
+    def test_optional_null_collections_are_treated_as_absent(self):
+        app = deployment()
+        app["metadata"]["annotations"] = None
+        app["spec"]["template"]["metadata"]["annotations"] = None
+        pod = app["spec"]["template"]["spec"]
+        pod["volumes"] = None
+        pod["initContainers"] = None
+        pod["containers"][0].update({"env": None, "envFrom": None, "volumeMounts": None})
+        result = convert([app])
+        self.assertFalse(result.blocked)
+        template = result.workloads[0]["properties"]["template"]
+        self.assertEqual(template["containers"][0]["env"], [])
+        self.assertNotIn("volumeMounts", template["containers"][0])
+        self.assertNotIn("volumes", template)
+
+    def test_invalid_optional_collection_type_is_not_silently_discarded(self):
+        app = deployment()
+        app["spec"]["template"]["spec"]["containers"][0]["env"] = {}
+        with self.assertRaisesRegex(InputError, "env.*array"):
+            convert([app])
+
+    def test_null_secret_data_and_container_resources_are_empty(self):
+        app = deployment()
+        container = app["spec"]["template"]["spec"]["containers"][0]
+        container["resources"] = None
+        container["envFrom"] = [{"secretRef": {"name": "creds"}}]
+        secret = {"apiVersion": "v1", "kind": "Secret",
+                  "metadata": {"name": "creds", "namespace": "default"},
+                  "data": None, "stringData": {"TOKEN": "do-not-export"}}
+        result = convert([app, secret])
+        self.assertFalse(result.blocked)
+        env = result.workloads[0]["properties"]["template"]["containers"][0]["env"]
+        self.assertEqual(env[0]["name"], "TOKEN")
+        self.assertIn("secretRef", env[0])
+
+    def test_invalid_probe_is_omitted_but_reported(self):
+        app = deployment()
+        container = app["spec"]["template"]["spec"]["containers"][0]
+        container["startupProbe"] = {"httpGet": {"port": 8080}, "failureThreshold": 30}
+        container["readinessProbe"] = {"tcpSocket": {"port": 8080}, "failureThreshold": 3}
+        result = convert([app])
+        self.assertTrue(result.blocked)
+        self.assertIn("PROBE_RANGE", [f.code for f in result.findings])
+        probes = result.workloads[0]["properties"]["template"]["containers"][0]["probes"]
+        self.assertEqual([probe["type"] for probe in probes], ["Readiness"])
+
+    def test_untranslated_volume_mount_is_omitted_but_reported(self):
+        app = deployment()
+        pod = app["spec"]["template"]["spec"]
+        pod["volumes"] = [{"name": "scratch", "emptyDir": {}},
+                          {"name": "data", "persistentVolumeClaim": {"claimName": "data"}}]
+        pod["containers"][0]["volumeMounts"] = [
+            {"name": "scratch", "mountPath": "/scratch"},
+            {"name": "data", "mountPath": "/data"},
+        ]
+        result = convert([app])
+        self.assertTrue(result.blocked)
+        findings = [f for f in result.findings if f.code == "UNRESOLVED_VOLUME"]
+        self.assertEqual(len(findings), 1)
+        self.assertIn("data", findings[0].message)
+        mounts = result.workloads[0]["properties"]["template"]["containers"][0]["volumeMounts"]
+        self.assertEqual([mount["volumeName"] for mount in mounts], ["scratch"])
+
     def test_namespace_and_selector_join_not_first_service(self):
         app = deployment()
         other = deployment("api", "other")

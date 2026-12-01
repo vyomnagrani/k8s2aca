@@ -22,6 +22,24 @@ def ref(resource: Resource) -> str:
     return f"{resource['kind']} {resource['metadata']['namespace']}/{resource['metadata']['name']}"
 
 
+def optional_array(obj: Resource, key: str) -> list:
+    value = obj.get(key)
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise InputError(f"{key} must be an array or null.")
+    return value
+
+
+def optional_object(obj: Resource, key: str) -> Resource:
+    value = obj.get(key)
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise InputError(f"{key} must be an object or null.")
+    return value
+
+
 def azure_name(value: str) -> str:
     normalized = re.sub("[^a-z0-9-]", "-", value.lower())
     normalized = re.sub("-+", "-", normalized).strip("-")
@@ -127,7 +145,7 @@ class Converter:
 
     def env(self, container: Resource) -> list[Resource]:
         values: dict[str, Resource] = {}
-        for source in container.get("envFrom", []):
+        for source in optional_array(container, "envFrom"):
             self.unsupported_fields(source, {"prefix", "configMapRef", "secretRef"}, "envFrom")
             for kind, field_name in (("ConfigMap", "configMapRef"), ("Secret", "secretRef")):
                 if field_name not in source:
@@ -139,7 +157,7 @@ class Converter:
                     self.finding("warning" if entry.get("optional") else "blocker", "MISSING_REFERENCE",
                                  f"{kind} for envFrom is absent.", "Include the referenced resource in the input.")
                     continue
-                data = {**target.get("data", {}), **target.get("stringData", {})}
+                data = {**optional_object(target, "data"), **optional_object(target, "stringData")}
                 for key in sorted(data):
                     name = source.get("prefix", "") + key
                     if kind == "ConfigMap" and not isinstance(data[key], str):
@@ -149,7 +167,7 @@ class Converter:
                     if kind == "ConfigMap" and ("$(" in data[key] or ".svc" in data[key]):
                         self.finding("blocker", "ENV_RUNTIME_SEMANTICS", "ConfigMap environment uses Kubernetes expansion or DNS.",
                                      "Replace Kubernetes references with explicit ACA endpoints/values.")
-        for entry in container.get("env", []):
+        for entry in optional_array(container, "env"):
             self.unsupported_fields(entry, {"name", "value", "valueFrom"}, "env")
             name = entry["name"]
             if "value" in entry:
@@ -171,7 +189,7 @@ class Converter:
             kind = "Secret" if field_name == "secretKeyRef" else "ConfigMap"
             target = self.lookup(kind, target_ref["name"])
             key = target_ref["key"]
-            data = {**target.get("data", {}), **target.get("stringData", {})} if target else {}
+            data = {**optional_object(target, "data"), **optional_object(target, "stringData")} if target else {}
             if key not in data:
                 self.finding("warning" if target_ref.get("optional") else "blocker", "MISSING_REFERENCE",
                              f"{kind} or requested key is absent.", "Include the dependency or replace the reference.")
@@ -189,7 +207,7 @@ class Converter:
         probes = []
         for key, probe_type in (("livenessProbe", "Liveness"), ("readinessProbe", "Readiness"),
                                 ("startupProbe", "Startup")):
-            if key not in container:
+            if container.get(key) is None:
                 continue
             source = container[key]
             self.unsupported_fields(source, {"httpGet", "tcpSocket", "initialDelaySeconds", "periodSeconds",
@@ -204,12 +222,20 @@ class Converter:
             action = dict(source[handler])
             self.unsupported_fields(action, {"port", "path", "scheme", "httpHeaders", "host"}, key)
             action["port"] = self.resolve_port(action["port"], [container])
+            invalid = False
             for timing, low, high in (("initialDelaySeconds", 0, 60), ("periodSeconds", 1, 240),
                                        ("timeoutSeconds", 1, 240), ("failureThreshold", 1, 10),
                                        ("successThreshold", 1, 10)):
+                if timing in probe and (isinstance(probe[timing], bool)
+                                        or not isinstance(probe[timing], int)):
+                    raise InputError(f"{key}.{timing} must be an integer.")
                 if timing in probe and not low <= probe[timing] <= high:
+                    invalid = True
                     self.finding("blocker", "PROBE_RANGE", f"{key}.{timing} exceeds the selected ACA API range.",
-                                 "Tune the probe for ACA before deployment.")
+                                 "The probe is omitted from the draft. Design and test an ACA-compatible probe "
+                                 "without assuming the Kubernetes startup or failure budget is preserved.")
+            if invalid:
+                continue
             if probe.get("initialDelaySeconds") == 0:
                 probe.pop("initialDelaySeconds")
             probe[handler] = action
@@ -218,7 +244,7 @@ class Converter:
 
     def resolve_port(self, port: Any, containers: list[Resource]) -> int:
         if isinstance(port, str):
-            candidates = {p["containerPort"] for c in containers for p in c.get("ports", [])
+            candidates = {p["containerPort"] for c in containers for p in optional_array(c, "ports")
                           if p.get("name") == port}
             if len(candidates) != 1:
                 raise InputError("Named port cannot be resolved uniquely against selected pod containers.")
@@ -246,9 +272,10 @@ class Converter:
                     self.finding("blocker", "COMMAND_RUNTIME_SEMANTICS", "Command uses Kubernetes expansion or DNS.",
                                  "Replace Kubernetes-specific arguments with explicit ACA values.")
         target["env"] = self.env(source)
-        limits = source.get("resources", {}).get("limits", {})
-        requests = source.get("resources", {}).get("requests", {})
-        self.unsupported_fields(source.get("resources", {}), {"limits", "requests"}, "resources")
+        resources = optional_object(source, "resources")
+        limits = optional_object(resources, "limits")
+        requests = optional_object(resources, "requests")
+        self.unsupported_fields(resources, {"limits", "requests"}, "resources")
         for fields in (limits, requests):
             if set(fields) - {"cpu", "memory"}:
                 self.finding("blocker", "EXTENDED_RESOURCES", "GPU, ephemeral-storage, or extended resources requested.",
@@ -263,12 +290,12 @@ class Converter:
         if cpu != Decimal(units) / 4 or memory != Decimal(units) / 2:
             self.finding("warning", "RESOURCE_ROUNDING", "CPU/memory rounded up to a Consumption-compatible pair.",
                          "Review cost and load-test; Kubernetes requests/limits do not have identical ACA semantics.")
-        for port in source.get("ports", []):
+        for port in optional_array(source, "ports"):
             self.unsupported_fields(port, {"name", "containerPort", "protocol"}, "container.ports")
             if port.get("protocol", "TCP") != "TCP":
                 self.finding("blocker", "UDP_PORT", "UDP/SCTP ports are not supported by this target.",
                              "Keep this endpoint on AKS or redesign its transport.")
-        for mount in source.get("volumeMounts", []):
+        for mount in optional_array(source, "volumeMounts"):
             self.unsupported_fields(mount, {"name", "mountPath", "subPath", "readOnly"}, "volumeMount")
             target.setdefault("volumeMounts", []).append({
                 "volumeName": mount["name"], "mountPath": mount["mountPath"],
@@ -290,7 +317,7 @@ class Converter:
 
     def volumes(self, pod: Resource) -> list[Resource]:
         result = []
-        for volume in pod.get("volumes", []):
+        for volume in optional_array(pod, "volumes"):
             if set(volume) == {"name", "emptyDir"} and not volume["emptyDir"]:
                 result.append({"name": volume["name"], "storageType": "EmptyDir"})
             elif set(volume) == {"name", "secret"}:
@@ -301,7 +328,7 @@ class Converter:
                     self.finding("blocker", "MISSING_REFERENCE", "Secret volume dependency is absent.",
                                  "Include the Secret resource; its values will not be exported.")
                     continue
-                data = {**secret.get("data", {}), **secret.get("stringData", {})}
+                data = {**optional_object(secret, "data"), **optional_object(secret, "stringData")}
                 items = source.get("items", [{"key": k, "path": k} for k in sorted(data)])
                 entries = []
                 for item in items:
@@ -501,14 +528,14 @@ class Converter:
         if pod_template is not resource:
             self.annotations({"kind": resource["kind"], "metadata": {
                 **resource["metadata"], "annotations": pod_template.get("metadata", {}).get("annotations", {})}})
-        containers = pod.get("containers", [])
+        containers = optional_array(pod, "containers")
         if not containers:
             raise InputError(f"{ref(resource)} has no containers.")
-        all_sources = containers + pod.get("initContainers", [])
+        all_sources = containers + optional_array(pod, "initContainers")
         container_names = [c.get("name") for c in all_sources]
         if len(set(container_names)) != len(container_names):
             raise InputError("Container and init-container names must be unique within a workload.")
-        volume_names = [v.get("name") for v in pod.get("volumes", [])]
+        volume_names = [v.get("name") for v in optional_array(pod, "volumes")]
         if len(set(volume_names)) != len(volume_names):
             raise InputError("Volume names must be unique within a workload.")
         template: Resource = {"containers": [self.container(c) for c in containers]}
@@ -523,9 +550,19 @@ class Converter:
             template["volumes"] = volumes
         names = {v["name"] for v in volumes}
         for container in all_containers:
-            if any(m["volumeName"] not in names for m in container.get("volumeMounts", [])):
-                self.finding("blocker", "UNRESOLVED_VOLUME", "Container references a volume not emitted for ACA.",
-                             "Resolve storage redesign before using this draft.")
+            retained = []
+            for mount in container.get("volumeMounts", []):
+                if mount["volumeName"] in names:
+                    retained.append(mount)
+                else:
+                    self.finding("blocker", "UNRESOLVED_VOLUME",
+                                 f"Container {container['name']} mount for volume {mount['volumeName']} is omitted "
+                                 "because that volume is not emitted for ACA.",
+                                 "Resolve storage redesign and restore the mount before using this draft.")
+            if retained:
+                container["volumeMounts"] = retained
+            else:
+                container.pop("volumeMounts", None)
         configuration: Resource = {}
         if kind in JOB_KINDS:
             configuration.update({"triggerType": "Schedule" if kind == "CronJob" else "Manual",
@@ -579,7 +616,7 @@ class Converter:
                                                          if k in used_secrets]})
 
     def annotations(self, resource: Resource):
-        for key in resource.get("metadata", {}).get("annotations", {}):
+        for key in optional_object(optional_object(resource, "metadata"), "annotations"):
             if key in {"kubectl.kubernetes.io/last-applied-configuration", "deployment.kubernetes.io/revision"}:
                 continue
             if key.startswith(("meta.helm.sh/", "helm.sh/")) and key not in {"helm.sh/hook", "helm.sh/resource-policy"}:

@@ -64,6 +64,9 @@ App Configuration requires SDK/provider integration, identity/RBAC and a refresh
 magically supply mounted files. ConfigMap files need image/init-container materialization or application
 changes. PVCs/CSI/hostPath need Azure Files/managed storage or a managed database, with a data migration plan.
 `emptyDir: {}` maps to replica-scoped EmptyDir; medium/size constraints require review.
+When a volume cannot be translated, its mounts are omitted from the blocked draft and identified in the
+assessment. Probes with timings outside the selected ACA API range are likewise omitted and blocked rather
+than silently clamped; redesign and test their startup and failure budgets before deployment.
 
 ## Operators and other resources
 

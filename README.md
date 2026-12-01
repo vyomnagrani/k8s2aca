@@ -82,6 +82,8 @@ multiple Container Apps/Jobs and system-assigned identities. It requires `migrat
 It does **not** create permissions for identities or assume that a missing Azure dependency works.
 ACA YAML is a review skeleton: Bicep binds the environment and secure secret values; don't feed these files to
 `az deployment group create` as ARM templates.
+Blocked drafts omit mounts whose volumes cannot be translated and probes outside the selected ACA API range;
+the assessment identifies each omission. These drafts are incomplete design aids, not deployable equivalents.
 
 Exit codes: **0** = bundle written with no static blockers (still needs review); **1** = input/tool/I/O error;
 **2** = assessment written with blockers, or warnings when `--strict` is supplied
